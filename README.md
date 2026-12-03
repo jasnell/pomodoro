@@ -108,7 +108,11 @@ line ends. Otherwise they point into a scratch buffer.
 `Parse()` takes UTF-8, with or without a byte order mark. One pass before
 parsing validates the encoding (16 bytes at a time, or with simdutf). It also
 rejects control characters and bare CRs, so the parser itself never checks
-for them.
+for them. Inputs of 4 GiB or more fail with `Error::kInputTooLarge`.
+
+The input must not change while `Parse()` runs, since the parser relies on
+that one pass. A binding that parses memory other code can write to (such as
+a `SharedArrayBuffer`) should copy it first.
 
 Scanning uses 16-byte vectors: GCC and Clang vector extensions, which
 compile to SSE2, NEON and so on, or SSE2 intrinsics on x64 MSVC. Define
@@ -165,6 +169,7 @@ pomodoro::EmitResult result = emitter.Finish();
   create a one-byte string without scanning it again.
 * `Emitter<>` writes directly into a `std::string`. Any other sink can be
   passed as the template parameter, and output is buffered in 64 KiB chunks.
+  A sink must not call the emitter that is writing to it.
 * `Reset()` reuses an emitter.
 
 ## Building and testing
