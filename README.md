@@ -129,6 +129,15 @@ date-time, local date, local time), the date and time, `nanosecond`, and
 `ParseOptions::max_depth` (default 256) limits nesting of inline arrays and
 tables. Dotted keys inside inline tables count toward it.
 
+Table headers and dotted keys outside inline tables are not limited: each
+key part nests one more table, so `[a.a.a...]` or `a.a.a... = 1` in a
+200 KiB input is 100,000 tables deep. The parser does not recurse on them,
+but code that walks the result recursively (building a tree, converting it,
+comparing or freeing it) can overflow its stack. Such code should limit the
+depth itself. A handler can do so as it goes: a container's depth is its
+`parent`'s plus one, kept in a vector indexed by id, and returning `false`
+stops the parse.
+
 ## Emitting
 
 ```cpp
