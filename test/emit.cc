@@ -378,6 +378,21 @@ static void TestSinksAndReset() {
   r.Bool(true);
   EXPECT(r.Finish());
   EXPECT_EQ(out, "b = true\n");
+
+  // A value may point into the output string, which writing the key moves.
+  // Each document holds all the output so far, so the string outgrows its
+  // capacity several times.
+  std::string grown(100, 'p');
+  std::string expected = grown;
+  for (int i = 0; i < 14; ++i) {
+    const std::string copy = expected;
+    Emitter<> a(&expected);
+    EXPECT(a.Key("k") && a.String(copy) && a.Finish());
+    Emitter<> b(&grown);
+    EXPECT(b.Key("k") && b.String(grown) && b.Finish());
+  }
+  EXPECT(grown.size() > (1u << 20));
+  EXPECT(grown == expected);
 }
 
 static void TestFloats() {
