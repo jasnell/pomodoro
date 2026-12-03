@@ -147,6 +147,7 @@ enum class Error : uint8_t {
   kDuplicateKey,      // a key or table defined twice, or in conflict
   kDepthExceeded,     // nesting exceeded ParseOptions::max_depth
   kAborted,           // a handler method returned false
+  kInputTooLarge,     // the input is 4 GiB or larger
 };
 
 struct Result {
@@ -1799,11 +1800,19 @@ inline size_t FormatDatetime(const Datetime& dt, char* out) {
 template <typename Handler>
 Result Parse(std::string_view input, Handler& handler,
              const ParseOptions& options) {
+  Result result;
+  // Offsets, key sizes, node indices and ids are 32-bit.
+  if (input.size() >= std::numeric_limits<uint32_t>::max()) {
+    result.error = Error::kInputTooLarge;
+    result.message = "the input is 4 GiB or larger";
+    result.line = 1;
+    result.column = 1;
+    return result;
+  }
   // A UTF-8 byte order mark is ignored.
   if (input.size() >= 3 && memcmp(input.data(), "\xEF\xBB\xBF", 3) == 0) {
     input.remove_prefix(3);
   }
-  Result result;
   Error error = Error::kNone;
   const char* message = "";
   bool ascii = true;
