@@ -1767,9 +1767,10 @@ inline size_t FormatDatetime(const Datetime& dt, char* out) {
   two(dt.minute);
   *o++ = ':';
   two(dt.second);
-  if (dt.nanosecond != 0) {
+  // Fields are reduced to their digits, so that an unvalidated Datetime
+  // cannot write past kMaxDatetimeLength bytes.
+  if (uint32_t ns = dt.nanosecond % 1000000000u; ns != 0) {
     *o++ = '.';
-    uint32_t ns = dt.nanosecond % 1000000000u;
     char digits[9];
     for (int i = 8; i >= 0; --i) {
       digits[i] = static_cast<char>('0' + ns % 10);

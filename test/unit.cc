@@ -504,6 +504,16 @@ static void TestDatetimes() {
   const size_t n = pomodoro::FormatDatetime(dt, buf);
   EXPECT_EQ(n, pomodoro::kMaxDatetimeLength);
   EXPECT_EQ(std::string(buf, n), "9999-12-31T23:59:60.999999999-23:59");
+  // Unvalidated fields, as a binding might pass them, stay in bounds: a
+  // multiple of a second has no fraction.
+  for (uint32_t ns : {1000000000u, 2000000000u, 4000000000u}) {
+    dt.nanosecond = ns;
+    const size_t m = pomodoro::FormatDatetime(dt, buf);
+    EXPECT_EQ(std::string(buf, m), "9999-12-31T23:59:60-23:59");
+  }
+  dt.nanosecond = 1000000001;
+  const size_t k = pomodoro::FormatDatetime(dt, buf);
+  EXPECT_EQ(std::string(buf, k), "9999-12-31T23:59:60.000000001-23:59");
 }
 
 static void TestInput() {
