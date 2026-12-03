@@ -147,6 +147,7 @@ enum class Error : uint8_t {
   kDuplicateKey,      // a key or table defined twice, or in conflict
   kDepthExceeded,     // nesting exceeded ParseOptions::max_depth
   kAborted,           // a handler method returned false
+  kInputTooLarge,     // the input is 4 GiB or larger
 };
 
 struct Result {
@@ -950,7 +951,7 @@ class Parser {
   bool ParseEscape(std::string* out) {
     const char* at = p_;
     const char c = At(p_ + 1);
-    char simple;
+    char simple = 0;
     int digits = 0;
     switch (c) {
       case 'b': simple = '\b'; break;
@@ -1767,9 +1768,10 @@ inline size_t FormatDatetime(const Datetime& dt, char* out) {
   two(dt.minute);
   *o++ = ':';
   two(dt.second);
-  if (dt.nanosecond != 0) {
+  // Fields are reduced to their digits, so that an unvalidated Datetime
+  // cannot write past kMaxDatetimeLength bytes.
+  if (uint32_t ns = dt.nanosecond % 1000000000u; ns != 0) {
     *o++ = '.';
-    uint32_t ns = dt.nanosecond % 1000000000u;
     char digits[9];
     for (int i = 8; i >= 0; --i) {
       digits[i] = static_cast<char>('0' + ns % 10);
@@ -1798,11 +1800,19 @@ inline size_t FormatDatetime(const Datetime& dt, char* out) {
 template <typename Handler>
 Result Parse(std::string_view input, Handler& handler,
              const ParseOptions& options) {
+  Result result;
+  // Offsets, key sizes, node indices and ids are 32-bit.
+  if (input.size() >= std::numeric_limits<uint32_t>::max()) {
+    result.error = Error::kInputTooLarge;
+    result.message = "the input is 4 GiB or larger";
+    result.line = 1;
+    result.column = 1;
+    return result;
+  }
   // A UTF-8 byte order mark is ignored.
   if (input.size() >= 3 && memcmp(input.data(), "\xEF\xBB\xBF", 3) == 0) {
     input.remove_prefix(3);
   }
-  Result result;
   Error error = Error::kNone;
   const char* message = "";
   bool ascii = true;

@@ -504,6 +504,16 @@ static void TestDatetimes() {
   const size_t n = pomodoro::FormatDatetime(dt, buf);
   EXPECT_EQ(n, pomodoro::kMaxDatetimeLength);
   EXPECT_EQ(std::string(buf, n), "9999-12-31T23:59:60.999999999-23:59");
+  // Unvalidated fields, as a binding might pass them, stay in bounds: a
+  // multiple of a second has no fraction.
+  for (uint32_t ns : {1000000000u, 2000000000u, 4000000000u}) {
+    dt.nanosecond = ns;
+    const size_t m = pomodoro::FormatDatetime(dt, buf);
+    EXPECT_EQ(std::string(buf, m), "9999-12-31T23:59:60-23:59");
+  }
+  dt.nanosecond = 1000000001;
+  const size_t k = pomodoro::FormatDatetime(dt, buf);
+  EXPECT_EQ(std::string(buf, k), "9999-12-31T23:59:60.000000001-23:59");
 }
 
 static void TestInput() {
@@ -522,6 +532,17 @@ static void TestInput() {
   // Arrays and inline tables span lines, with comments.
   EXPECT(Valid("a = [\n  1, # one\n  2,\n]\nb = {\n  x = 1, # c\n  y = 2,\n}"));
   EXPECT(Valid("a = { }\nb = {\n}\nc = [ ]\nd = [\n]"));
+  // Inputs of 4 GiB or more are rejected before they are read (the view
+  // below is longer than its buffer, which is never read past its start).
+  {
+    const char small[8] = "a = 1\n";
+    pomodoro::BaseHandler h;
+    for (size_t size : {size_t{0xFFFFFFFF}, size_t{1} << 32, size_t{1} << 40}) {
+      const pomodoro::Result too_large =
+          pomodoro::Parse(std::string_view(small, size), h);
+      EXPECT_EQ(too_large.error, pomodoro::Error::kInputTooLarge);
+    }
+  }
 }
 
 static void TestDepth() {

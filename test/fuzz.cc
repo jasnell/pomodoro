@@ -5,9 +5,12 @@
 //    data, and re-emitting must reproduce the output;
 //  * aborting from a handler at any event must stop with kAborted.
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "emit_tree.h"
 
@@ -26,6 +29,22 @@ struct AbortAt : pomodoro::BaseHandler {
     return Tick();
   }
 };
+
+// The nesting depth of a document, without recursion.
+size_t Depth(const tree::Document& doc) {
+  std::vector<std::pair<size_t, size_t>> stack{{0, 1}};  // value, depth
+  size_t depth = 0;
+  while (!stack.empty()) {
+    const auto [i, d] = stack.back();
+    stack.pop_back();
+    depth = std::max(depth, d);
+    for (const auto& entry : doc.values[i].table) {
+      stack.push_back({entry.second, d + 1});
+    }
+    for (size_t child : doc.values[i].array) stack.push_back({child, d + 1});
+  }
+  return depth;
+}
 
 [[noreturn]] void Die(const char* what, const std::string& text) {
   fprintf(stderr, "%s\n--- output ---\n%s\n", what, text.c_str());
@@ -59,6 +78,10 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
       Die("abort not reported", "");
     }
   }
+
+  // The tree helpers below recurse, and dotted keys and table headers can
+  // nest tables without limit (max_depth bounds only inline values).
+  if (Depth(doc) > 1000) return 0;
 
   for (bool ascii : {false, true}) {
     pomodoro::EmitOptions options;

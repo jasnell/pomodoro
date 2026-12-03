@@ -327,6 +327,14 @@ class Emitter {
   }
 
   bool String(std::string_view value) {
+    if constexpr (kDirect) {
+      // Writing the key can move the output string, so a value that points
+      // into it is copied first. (With other sinks, values must not point
+      // into the sink's output.)
+      if (PointsIntoOutput(value)) [[unlikely]] {
+        return String(std::string(value));
+      }
+    }
     if (!BeginValue()) return false;
     if (!AppendString(buf_, value)) return false;
     return EndValue();
@@ -618,6 +626,12 @@ class Emitter {
     written_ += buf_->size();
     buf_->clear();
     return true;
+  }
+
+  bool PointsIntoOutput(std::string_view s) const {
+    const auto p = reinterpret_cast<uintptr_t>(s.data());
+    const auto begin = reinterpret_cast<uintptr_t>(buf_->data());
+    return !s.empty() && p - begin <= buf_->capacity();
   }
 
   // Writes a string value, as a literal string when that avoids escapes.
