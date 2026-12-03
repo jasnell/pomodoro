@@ -538,9 +538,9 @@ static void TestInput() {
     const char small[8] = "a = 1\n";
     pomodoro::BaseHandler h;
     for (size_t size : {size_t{0xFFFFFFFF}, size_t{1} << 32, size_t{1} << 40}) {
-      const pomodoro::Result r =
+      const pomodoro::Result too_large =
           pomodoro::Parse(std::string_view(small, size), h);
-      EXPECT_EQ(r.error, pomodoro::Error::kInputTooLarge);
+      EXPECT_EQ(too_large.error, pomodoro::Error::kInputTooLarge);
     }
   }
 }

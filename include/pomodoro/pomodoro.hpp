@@ -951,7 +951,7 @@ class Parser {
   bool ParseEscape(std::string* out) {
     const char* at = p_;
     const char c = At(p_ + 1);
-    char simple;
+    char simple = 0;
     int digits = 0;
     switch (c) {
       case 'b': simple = '\b'; break;
