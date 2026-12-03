@@ -411,6 +411,57 @@ static void TestFloats() {
   EXPECT(bad == 0);
 }
 
+// The fixed-notation fast path writes exactly what std::to_chars writes,
+// wherever it applies.
+static void TestFastFloats() {
+#if defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L
+  std::mt19937_64 rng(777);
+  size_t used = 0, differ = 0;
+  auto check = [&](double v) {
+    char fast[64];
+    const size_t n = pomodoro::detail::FormatFixedFast(v, fast);
+    if (n == 0) return;
+    ++used;
+    char ref[64];
+    const size_t m =
+        static_cast<size_t>(std::to_chars(ref, ref + sizeof(ref), v).ptr - ref);
+    if (n != m || memcmp(fast, ref, n) != 0) {
+      if (differ++ < 5) {
+        fprintf(stderr, "fast %.*s, to_chars %.*s\n", static_cast<int>(n),
+                fast, static_cast<int>(m), ref);
+      }
+    }
+  };
+  static const double kPow10[] = {1e0, 1e1, 1e2,  1e3,  1e4,  1e5,  1e6,  1e7,
+                                  1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+                                  1e16, 1e17};
+  for (int i = 0; i < 3000000; ++i) {
+    // Short decimals of every magnitude the fast path covers, and their
+    // neighbors (which mostly need 17 digits).
+    const uint64_t digits = rng() % 1000000000000000000ULL >> (rng() % 60);
+    const double v = static_cast<double>(digits) / kPow10[rng() % 18] *
+                     (rng() & 1 ? 1 : -1);
+    check(v);
+    check(std::nextafter(v, 1e300));
+    check(std::nextafter(v, -1e300));
+    uint64_t bits = rng();
+    double r;
+    memcpy(&r, &bits, sizeof(r));
+    check(r);
+  }
+  for (double v : {0.001, 0.0011, 0.1, 0.2, 0.3, 0.1 + 0.2, 1.5, 999999.5,
+                   1e6 + 0.5, 123456789.125, 1e13 + 0.5, 99999999999999.9,
+                   0.30000000000000004, 1.0000000000000002, 2.5e-3}) {
+    check(v);
+    check(-v);
+  }
+  printf("fast float path: %zu values, %zu differ from to_chars\n", used,
+         differ);
+  EXPECT(used > 1000000);
+  EXPECT(differ == 0);
+#endif
+}
+
 // Round trip of every valid toml-test case.
 static void TestSuite(const std::string& root) {
   const std::string list = root + "/tests/files-toml-1.1.0";
@@ -480,6 +531,7 @@ int main(int argc, char** argv) {
   TestMisuse();
   TestSinksAndReset();
   TestFloats();
+  TestFastFloats();
   if (argc > 1) TestSuite(argv[1]);
   printf("%d checks, %d failures\n", checks, failures);
   return failures ? 1 : 0;

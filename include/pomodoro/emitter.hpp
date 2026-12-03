@@ -93,6 +93,8 @@ class StringSink {
     out_->append(data, size);
     return true;
   }
+  // The emitter writes to this string directly, without a buffer.
+  std::string* string() const { return out_; }
 
  private:
   std::string* out_;
@@ -108,9 +110,41 @@ inline uint64_t StringSpecialMask(uint64_t w) {
          ExactByte(w, 0x7F) | (w & kHighs);
 }
 
-inline bool NeedsCheck(char c) {
+inline bool IsSpecial(char c) {
   const auto u = static_cast<uint8_t>(c);
   return u < 0x20 || u >= 0x7F || c == '"' || c == '\\';
+}
+
+// The first byte at or after p that IsSpecial(), or (if `apostrophes`) is
+// an apostrophe, or end.
+inline const char* FindSpecial(const char* p, const char* end,
+                               bool apostrophes) {
+#if defined(POMODORO_VECTOR_EXTENSIONS)
+  const uint8_t apostrophe = apostrophes ? '\'' : '"';
+  while (end - p >= 16) {
+    V16 b;
+    memcpy(&b, p, 16);
+    const V16 m = (V16)(b < 0x20) | (V16)(b >= 0x7F) | (V16)(b == '"') |
+                  (V16)(b == '\\') | (V16)(b == apostrophe);
+    uint64_t lo, hi;
+    memcpy(&lo, &m, 8);
+    memcpy(&hi, reinterpret_cast<const char*>(&m) + 8, 8);
+    if (lo | hi) {
+      if constexpr (std::endian::native == std::endian::big) break;
+      return lo ? p + FirstByte(lo) : p + 8 + FirstByte(hi);
+    }
+    p += 16;
+  }
+#endif
+  while (end - p >= 8) {
+    const uint64_t w = LoadWord(p);
+    const uint64_t m =
+        StringSpecialMask(w) | (apostrophes ? ExactByte(w, '\'') : 0);
+    if (m) return p + FirstByte(m);
+    p += 8;
+  }
+  while (p < end && !IsSpecial(*p) && !(apostrophes && *p == '\'')) ++p;
+  return p;
 }
 
 inline bool IsBareKey(std::string_view s) {
@@ -121,8 +155,62 @@ inline bool IsBareKey(std::string_view s) {
   return true;
 }
 
+// The shortest fixed-notation form of v, or 0 when this fast path does not
+// apply: it needs 1e-3 <= |v| < 1e14, a non-integer, and at most K
+// decimals, where K = 9 below 1e6 and one less for each digit above. The
+// result is then what std::to_chars(v) writes (fixed notation is the
+// shorter there), and it is much faster.
+//
+// Why it works: say m / 10^k reads back as v for some k <= K, and let
+// M = m * 10^(K-k), which is below 10^15 < 2^50. v is within M * 2^-53 of
+// M / 10^K, so v * 10^K is within 0.25 of M (counting its own rounding),
+// and rounding gives exactly M; M / 10^K, correctly rounded, is v again.
+// So when the test below fails, no k <= K works. When it passes, every form
+// that works is M with trailing zeros removed (such forms are at least
+// 10^-K apart, far more than v's precision), and removing all of them gives
+// the shortest.
+inline size_t FormatFixedFast(double v, char* buf) {
+  static constexpr double kPow10[] = {1e0, 1e1, 1e2,  1e3,  1e4,  1e5,  1e6, 1e7,
+                                      1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14};
+  const double a = v < 0 ? -v : v;
+  if (!(a >= 1e-3 && a < 1e14)) return 0;
+  int k = 9;
+  for (int d = 6; d <= 14; ++d) {
+    if (a < kPow10[d]) break;
+    k = 14 - d;  // |v| >= 10^d: K = 15 - (d + 1)
+  }
+  const double scale = kPow10[k];
+  const double m = std::nearbyint(a * scale);
+  if (m / scale != a) return 0;
+  uint64_t digits = static_cast<uint64_t>(m);
+  while (k > 0 && digits % 10 == 0) {
+    digits /= 10;
+    --k;
+  }
+  if (k == 0) return 0;  // an integer: to_chars may prefer an exponent
+  char tmp[24];
+  const int n = static_cast<int>(std::to_chars(tmp, tmp + sizeof(tmp), digits).ptr - tmp);
+  size_t len = 0;
+  if (v < 0) buf[len++] = '-';
+  if (n > k) {
+    memcpy(buf + len, tmp, static_cast<size_t>(n - k));
+    len += static_cast<size_t>(n - k);
+    buf[len++] = '.';
+    memcpy(buf + len, tmp + n - k, static_cast<size_t>(k));
+    len += static_cast<size_t>(k);
+  } else {
+    buf[len++] = '0';
+    buf[len++] = '.';
+    for (int i = n; i < k; ++i) buf[len++] = '0';
+    memcpy(buf + len, tmp, static_cast<size_t>(n));
+    len += static_cast<size_t>(n);
+  }
+  return len;
+}
+
 // Writes a float so that it reads back as the same value, and as a float.
 inline size_t FormatDouble(double v, char* buf) {
+  if (const size_t n = FormatFixedFast(v, buf)) return n;
   if (std::isnan(v)) {
     memcpy(buf, "nan", 3);
     return 3;
@@ -207,7 +295,15 @@ class Emitter {
     path_.clear();
     key_.clear();
     has_key_ = false;
-    buf_.clear();
+    if constexpr (kDirect) {
+      buf_ = sink_.string();
+      // Drop an unfinished document (unless the caller already did).
+      if (!finished_ && buf_->size() > base_) buf_->resize(base_);
+      base_ = buf_->size();
+    } else {
+      buf_->clear();
+    }
+    finished_ = false;
     written_ = 0;
     ascii_ = true;
   }
@@ -232,7 +328,7 @@ class Emitter {
 
   bool String(std::string_view value) {
     if (!BeginValue()) return false;
-    if (!AppendString(&buf_, value)) return false;
+    if (!AppendString(buf_, value)) return false;
     return EndValue();
   }
 
@@ -380,7 +476,9 @@ class Emitter {
     if (frames_.size() != 1 || has_key_) {
       return Fail(EmitError::kInvalidState, "the document is incomplete");
     }
-    return Flush();
+    if (!Flush()) return false;
+    finished_ = true;
+    return true;
   }
 
   const EmitResult& result() const { return result_; }
@@ -449,7 +547,9 @@ class Emitter {
   }
 
   void Separate() {
-    if (written_ + buf_.size() > 0) Append("\n", 1);
+    if (kDirect ? buf_->size() > base_ : written_ + buf_->size() > 0) {
+      Append("\n", 1);
+    }
   }
 
   void WriteHeader(Frame& f) {
@@ -501,120 +601,104 @@ class Emitter {
   bool EndValue() {
     if (!ok()) return false;
     if (IsBlock(frames_.back().kind)) Append("\n", 1);
-    if (buf_.size() >= kMaxBuffer) return Flush();
+    if constexpr (!kDirect) {
+      if (buf_->size() >= kMaxBuffer) return Flush();
+    }
     return true;
   }
 
-  void Append(const char* data, size_t size) { buf_.append(data, size); }
+  void Append(const char* data, size_t size) { buf_->append(data, size); }
 
   bool Flush() {
-    if (buf_.empty()) return true;
-    if (!sink_.Write(buf_.data(), buf_.size())) {
+    if constexpr (kDirect) return true;
+    if (buf_->empty()) return true;
+    if (!sink_.Write(buf_->data(), buf_->size())) {
       return Fail(EmitError::kSinkFailed, "the sink failed");
     }
-    written_ += buf_.size();
-    buf_.clear();
+    written_ += buf_->size();
+    buf_->clear();
     return true;
   }
 
   // Writes a string value, as a literal string when that avoids escapes.
   bool AppendString(std::string* out, std::string_view s) {
-    // Fast path: printable ASCII without quotes or backslashes.
-    const char* p = s.data();
-    const char* end = p + s.size();
-    while (end - p >= 8) {
-      if (detail::StringSpecialMask(detail::LoadWord(p))) break;
-      p += 8;
-    }
-    while (p < end && !detail::NeedsCheck(*p)) ++p;
-    if (p == end) {
-      out->push_back('"');
-      out->append(s);
-      out->push_back('"');
-      return true;
-    }
-    // Look at the rest: a literal string is possible when the only special
-    // characters are quotes and backslashes (and tabs and, unless they must
-    // be escaped, non-ASCII characters).
-    // (The fast path skipped no apostrophes after p, but may have before.)
-    bool literal = memchr(s.data(), '\'', static_cast<size_t>(p - s.data())) ==
-                   nullptr;
-    bool needs = false;  // quotes or backslashes, which a literal avoids
-    for (const char* q = p; q < end;) {
-      const auto u = static_cast<uint8_t>(*q);
-      if (u >= 0x80) {
-        const size_t n = detail::Utf8SequenceLength(
-            reinterpret_cast<const uint8_t*>(q), static_cast<size_t>(end - q));
-        if (n == 0) return Fail(EmitError::kInvalidUtf8, "invalid UTF-8");
-        if (options_.escape_non_ascii) literal = false;
-        q += n;
-        continue;
-      }
-      if (*q == '"' || *q == '\\') {
-        needs = true;
-      } else if (*q == '\'' || (u < 0x20 && *q != '\t') || u == 0x7F) {
-        literal = false;
-      }
-      ++q;
-    }
-    if (literal && needs) {
-      out->push_back('\'');
-      out->append(s);
-      out->push_back('\'');
-      if (ascii_) ascii_ = IsAscii(s);
-      return true;
-    }
-    return AppendBasic(out, s);
-  }
-
-  static bool IsAscii(std::string_view s) {
-    for (char c : s) {
-      if (static_cast<uint8_t>(c) >= 0x80) return false;
-    }
-    return true;
+    return AppendQuoted(out, s, true);
   }
 
   // Writes a basic string ("..." with escapes).
   bool AppendBasic(std::string* out, std::string_view s) {
-    out->push_back('"');
+    return AppendQuoted(out, s, false);
+  }
+
+  // Writes s as a basic string, or (if `allow_literal`) as a literal string
+  // when that avoids escapes: when s has quotes or backslashes but no
+  // apostrophes or controls other than tab (and non-ASCII characters only
+  // if they need no escaping). One pass writes the basic string and finds
+  // out whether a literal would do; if so, it is written over it.
+  bool AppendQuoted(std::string* out, std::string_view s, bool allow_literal) {
+    const char* q = detail::FindSpecial(s.data(), s.data() + s.size(), false);
+    if (q == s.data() + s.size()) {
+      // Printable ASCII without quotes or backslashes, the usual case.
+      out->push_back('"');
+      out->append(s);
+      out->push_back('"');
+      return true;
+    }
+    return AppendQuotedSlow(out, s, q, allow_literal);
+  }
+
+  // AppendQuoted() from q, the first byte that needs a look.
+#if defined(__GNUC__) || defined(__clang__)
+  __attribute__((noinline))
+#endif
+  bool AppendQuotedSlow(std::string* out, std::string_view s, const char* q,
+                        bool allow_literal) {
     const char* p = s.data();
-    const char* end = p + s.size();
+    const char* const end = p + s.size();
+    const size_t start = out->size();
+    bool literal =
+        allow_literal &&
+        memchr(p, '\'', static_cast<size_t>(q - p)) == nullptr;
+    bool needs = false;  // quotes or backslashes, which a literal avoids
+    out->push_back('"');
     const char* run = p;
-    while (p < end) {
-      if (end - p >= 8 && !detail::StringSpecialMask(detail::LoadWord(p))) {
-        p += 8;
-        continue;
-      }
-      const char c = *p;
-      if (!detail::NeedsCheck(c)) {
-        ++p;
-        continue;
-      }
+    while (q < end) {
+      const char c = *q;
       const auto u = static_cast<uint8_t>(c);
+      if (c == '\'') {
+        literal = false;
+        q = detail::FindSpecial(q + 1, end, literal);
+        continue;
+      }
       if (u >= 0x80) {
         const size_t n = detail::Utf8SequenceLength(
-            reinterpret_cast<const uint8_t*>(p), static_cast<size_t>(end - p));
+            reinterpret_cast<const uint8_t*>(q), static_cast<size_t>(end - q));
         if (n == 0) return Fail(EmitError::kInvalidUtf8, "invalid UTF-8");
         if (!options_.escape_non_ascii) {
           ascii_ = false;
-          p += n;
-          continue;
+        } else {
+          literal = false;
+          out->append(run, static_cast<size_t>(q - run));
+          uint32_t cp = u & (n == 2 ? 0x1F : n == 3 ? 0x0F : 0x07);
+          for (size_t k = 1; k < n; ++k) {
+            cp = (cp << 6) | (static_cast<uint8_t>(q[k]) & 0x3F);
+          }
+          char buf[12];
+          const int len = cp < 0x10000
+                              ? snprintf(buf, sizeof(buf), "\\u%04X", cp)
+                              : snprintf(buf, sizeof(buf), "\\U%08X", cp);
+          out->append(buf, static_cast<size_t>(len));
+          run = q + n;
         }
-        out->append(run, static_cast<size_t>(p - run));
-        uint32_t cp = static_cast<uint32_t>(u) & (n == 2 ? 0x1F : n == 3 ? 0x0F : 0x07);
-        for (size_t k = 1; k < n; ++k) {
-          cp = (cp << 6) | (static_cast<uint8_t>(p[k]) & 0x3F);
-        }
-        char buf[12];
-        const int len = cp < 0x10000
-                            ? snprintf(buf, sizeof(buf), "\\u%04X", cp)
-                            : snprintf(buf, sizeof(buf), "\\U%08X", cp);
-        out->append(buf, static_cast<size_t>(len));
-        p += n;
-        run = p;
+        q = detail::FindSpecial(q + n, end, literal);
         continue;
       }
-      out->append(run, static_cast<size_t>(p - run));
+      if (c == '"' || c == '\\') {
+        needs = true;
+      } else if (c != '\t') {
+        literal = false;  // a control or DEL
+      }
+      out->append(run, static_cast<size_t>(q - run));
       switch (c) {
         case '"': out->append("\\\"", 2); break;
         case '\\': out->append("\\\\", 2); break;
@@ -629,10 +713,17 @@ class Emitter {
           out->append(buf, 6);
         }
       }
-      ++p;
-      run = p;
+      run = q + 1;
+      q = detail::FindSpecial(q + 1, end, literal);
     }
-    out->append(run, static_cast<size_t>(p - run));
+    if (literal && needs) {
+      out->resize(start);
+      out->push_back('\'');
+      out->append(s);
+      out->push_back('\'');
+      return true;
+    }
+    out->append(run, static_cast<size_t>(end - run));
     out->push_back('"');
     return true;
   }
@@ -645,7 +736,13 @@ class Emitter {
   std::string path_;  // the current header path, keys formatted
   std::string key_;   // the pending key, formatted
   bool has_key_ = false;
-  std::string buf_;
+  // Output not yet given to the sink, or (for a StringSink) the sink's
+  // string itself, written directly; base_ is where the document starts.
+  static constexpr bool kDirect = std::is_same_v<Sink, StringSink>;
+  std::string own_buf_;
+  std::string* buf_ = &own_buf_;
+  size_t base_ = 0;
+  bool finished_ = true;  // so that the first Reset() keeps prior contents
   size_t written_ = 0;
   bool ascii_ = true;
 };

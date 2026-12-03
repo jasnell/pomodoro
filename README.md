@@ -15,13 +15,13 @@ written for the same purpose.
 * **Spec compliant.** Passes all 720 cases of
   [toml-test](https://github.com/toml-lang/toml-test) for TOML 1.1.0, both
   valid and invalid ones.
-* **Fast.** Parses at roughly 160-910 MiB/s on typical inputs, 3-4 times
-  faster than toml++, with 34-38 heap allocations per document whatever its
-  size (see [Benchmarks](#benchmarks)).
+* **Fast.** Parses at roughly 330-1,700 MiB/s on typical inputs, 6-9 times
+  faster than toml++, with at most about 130 heap allocations for an 8 MiB
+  document (see [Benchmarks](#benchmarks)).
 * **Emitter included.** A streaming emitter writes TOML from calls such as
   `BeginTable()` and `String()`. Whatever a valid call sequence produces reads
   back as the same values.
-* **Small.** About 2,200 lines for both headers, against about 19,400 for
+* **Small.** About 2,600 lines for both headers, against about 19,400 for
   toml++ and 18,400 for toml11.
 * **Embeddable.** No exceptions, no RTTI, no global state, and no copy of the
   input. Optional use of [simdutf](https://github.com/simdutf/simdutf) and
@@ -33,8 +33,10 @@ written for the same purpose.
 #include <pomodoro/pomodoro.hpp>
 
 struct Handler : pomodoro::BaseHandler {
+  bool OnStart(bool ascii);
   bool OnTable(const pomodoro::Place& place, pomodoro::Id id);
   bool OnArray(const pomodoro::Place& place, pomodoro::Id id);
+  bool OnArrayEnd(pomodoro::Id id);
   bool OnString(const pomodoro::Place& place, std::string_view value);
   bool OnInteger(const pomodoro::Place& place, int64_t value);
   bool OnFloat(const pomodoro::Place& place, double value);
@@ -52,6 +54,16 @@ if (!result) {
 Handlers derive from `pomodoro::BaseHandler` and shadow the methods they need
 (dispatch is static). Returning `false` from any method stops parsing with
 `Error::kAborted`.
+
+* `OnStart(ascii)` comes first, once the input has been checked. When
+  `ascii` is true, every key and string that is a slice of the input is
+  ASCII, so a binding can create one-byte strings without scanning them.
+  (Strings with escapes may still decode to non-ASCII characters.)
+* `OnArrayEnd(id)` says an inline array is complete, so a binding can
+  collect its elements and create the array in one step. Arrays of tables
+  can grow until the end of the document and get no such event.
+* A handler that defines `OnArrayOfTables(place, id)` (it is not in
+  `BaseHandler`) gets arrays of tables there instead of in `OnArray()`.
 
 ### Ids and places
 
@@ -78,7 +90,12 @@ The guarantees are:
 
 All table rules (duplicate keys, redefined tables, dotted keys that extend
 inline or explicitly defined tables, `[[x]]` on a static array) are checked
-by the parser, through one hash index of keys for the whole document.
+by the parser, through an index of the document's keys. Each table keeps a
+short list of its children, and a table with more than eight moves them to
+a hash table. The keys of a closed inline table are never hashed, since
+nothing can look them up again. When the next `[[x]]` element starts, the
+index entries of the previous element are reused, so a long array of tables
+needs only as much index as its largest element.
 
 ### Lifetimes
 
@@ -89,9 +106,13 @@ line ends. Otherwise they point into a scratch buffer.
 ### Input
 
 `Parse()` takes UTF-8, with or without a byte order mark. One pass before
-parsing validates the encoding (word at a time, or with simdutf). It also
+parsing validates the encoding (16 bytes at a time, or with simdutf). It also
 rejects control characters and bare CRs, so the parser itself never checks
 for them.
+
+Scanning uses 16-byte vectors: GCC and Clang vector extensions, which
+compile to SSE2, NEON and so on, or SSE2 intrinsics on x64 MSVC. Define
+`POMODORO_NO_SIMD` for portable 8-byte loops only.
 
 ### Datetimes
 
@@ -134,14 +155,16 @@ pomodoro::EmitResult result = emitter.Finish();
 * Keys are bare when they can be. Strings are literal (`'...'`) when that
   avoids escapes, and basic otherwise.
 * Floats use the shortest form that round-trips, always contain `.` or `e`,
-  and include `inf` and `nan`.
+  and include `inf` and `nan`. Values with few decimals (such as `0.25` or
+  `1234.5`) take a fast path that gives the same output as
+  `std::to_chars`.
 * Output uses only TOML 1.0 syntax (`\u` escapes, not `\x` or `\e`), so
   1.0 parsers read it too.
 * `EmitOptions::escape_non_ascii` escapes non-ASCII characters.
   `ascii_only()` reports whether the output is pure ASCII, so a binding can
   create a one-byte string without scanning it again.
-* `Emitter<>` writes to a `std::string`. Any other sink can be passed as the
-  template parameter, and output is buffered in 64 KiB chunks.
+* `Emitter<>` writes directly into a `std::string`. Any other sink can be
+  passed as the template parameter, and output is buffered in 64 KiB chunks.
 * `Reset()` reuses an emitter.
 
 ## Building and testing
@@ -156,7 +179,10 @@ python3 test/check_suite.py build/pomodoro_json test/toml-test
 `pomodoro_unit` covers events, the table rules, errors and their positions,
 and limits. `pomodoro_emit` round-trips every valid suite case through the
 emitter (plain and ASCII-only, checking that a second round trip changes
-nothing) plus 200,000 random floats. There are two libFuzzer targets,
+nothing), 200,000 random floats, and a million values checked against
+`std::to_chars` for the float fast path. `test/diff_tomllib.py` compares
+the table rules with Python's `tomllib` on random documents built so that
+keys collide and tables are redefined. There are two libFuzzer targets,
 `fuzz.cc` for the parser and `fuzz_emit.cc` for the emitter, which checks
 that output parses back as the same values. `pomodoro.gyp` builds the
 library for Node.js.
@@ -183,17 +209,17 @@ dependencies, MiB/s, best of 10 (run-to-run variation is about 5-10%):
 
 | Input | events | tree | emit |
 | --- | ---: | ---: | ---: |
-| lockfile | 454 | 191 | 860 |
-| config | 188 | 100 | 514 |
-| data | 164 | 91 | 259 |
-| text | 913 | 460 | 813 |
+| lockfile | 1,030 | 296 | 939 |
+| config | 361 | 154 | 629 |
+| data | 326 | 140 | 317 |
+| text | 1,711 | 723 | 1,946 |
 
 Small documents, in nanoseconds per call:
 
 | Input | Bytes | events | tree | emit |
 | --- | ---: | ---: | ---: | ---: |
-| `pyproject.toml` | 1,100 | 1,859 | 5,342 | 1,607 |
-| `Cargo.toml` | 383 | 837 | 2,301 | 729 |
+| `pyproject.toml` | 1,100 | 1,527 | 4,874 | 1,333 |
+| `Cargo.toml` | 383 | 699 | 2,132 | 621 |
 
 Building values costs more than parsing, so in an embedding such as a
 JavaScript binding, creating objects is likely to dominate. Config and data
@@ -217,7 +243,7 @@ corpora:
 All were built with Clang 22 at `-O3`, each into its own program sharing one
 harness. Each parse builds the library's document and frees it, and so does
 pomodoro's `tree` column. bench.cc reuses its tree between runs, so these
-pomodoro numbers are a little lower than the ones above.
+pomodoro `tree` numbers are lower than the ones above.
 
 For every corpus, the output of each library's emitter was parsed back by
 pomodoro and checked to give the same values as the input. tomlc17 was run
@@ -227,10 +253,10 @@ with UTF-8 validation on (`check_utf8`), because pomodoro always validates.
 
 | Input | toml11 | toml++ | pomodoro, tree | pomodoro, events |
 | --- | ---: | ---: | ---: | ---: |
-| lockfile | 2 | 116 | 113 | 399 |
-| config | 2 | 51 | 70 | 220 |
-| data | 1 | 50 | 49 | 183 |
-| text | 7 | 264 | 458 | 902 |
+| lockfile | 2 | 122 | 148 | 1,108 |
+| config | 3 | 58 | 95 | 391 |
+| data | 1 | 52 | 64 | 350 |
+| text | 7 | 288 | 659 | 1,735 |
 
 tomlc17 limits tables and arrays to 16,384 entries (`TABLE_MAX`,
 `ARRAY_MAX`), and all four corpora exceed that, so it is measured only on
@@ -243,19 +269,19 @@ is then moved out. tomlc17 has no emitter.
 
 | Input | toml11 | toml++ | pomodoro |
 | --- | ---: | ---: | ---: |
-| lockfile | 41 | 206 | 772 |
-| config | 16 | 136 | 427 |
-| data | 17 | 67 | 272 |
-| text | 72 | 277 | 786 |
+| lockfile | 44 | 217 | 929 |
+| config | 17 | 153 | 607 |
+| data | 18 | 77 | 355 |
+| text | 85 | 285 | 1,972 |
 
 **Small documents**, nanoseconds per call:
 
 | Input | toml11 | toml++ | tomlc17 | pomodoro, tree | pomodoro, events |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `pyproject.toml`, parse | 380,929 | 8,699 | 7,528 | 5,437 | 1,767 |
-| `Cargo.toml`, parse | 134,932 | 4,154 | 3,034 | 2,315 | 754 |
-| `pyproject.toml`, emit | 42,862 | 5,422 | | 1,766 | |
-| `Cargo.toml`, emit | 18,716 | 2,043 | | 808 | |
+| `pyproject.toml`, parse | 361,157 | 8,538 | 7,115 | 4,882 | 1,423 |
+| `Cargo.toml`, parse | 129,391 | 3,866 | 2,843 | 2,169 | 645 |
+| `pyproject.toml`, emit | 40,848 | 5,065 | | 1,345 | |
+| `Cargo.toml`, emit | 17,987 | 1,869 | | 674 | |
 
 How to read these numbers:
 
@@ -265,9 +291,10 @@ How to read these numbers:
   `tree` column with the others to see the cost of building a tree.
 * **pomodoro's tree is a simple stand-in.** Every value in it holds a
   `std::string`, a `Datetime` and two `std::vector`s, and its table holds
-  a `std::string` copy of its key. That makes it about as fast as toml++'s tree on
-  lockfile and data. A binding builds its own values instead: in Node.js,
-  pomodoro parsed these corpora 2.2-2.9 times faster than toml++.
+  a `std::string` copy of its key. That makes it only a little faster than
+  toml++'s tree on lockfile and data. A binding builds its own values
+  instead: in Node.js, pomodoro parsed these corpora 3.3-3.9 times faster
+  than toml++.
 * **toml11 keeps more.** By default it keeps every value's comments, source
   location and formatting (integer base, string style, table layout), and
   its output reproduces the input's layout. That is a feature for editing
@@ -297,12 +324,15 @@ each library needs beyond holding the input. *Peak* is the most memory in
 use at any point. *Held* is what the parsed document still holds when
 parsing returns.
 
-**Parsing.** pomodoro does not allocate per value: parsing made 34 to 38
-allocations for any corpus, and 9 to 12 for the small documents. Its memory
+**Parsing.** pomodoro does not allocate per value: parsing made 4 to 134
+allocations for the corpora, and 5 or 6 for the small documents. Its memory
 is the key index, which has one entry per key so that duplicate keys and
-redefined tables can be detected. The index grows by doubling, so its peak
-was 1 to 4 times the input. Strings and keys are slices of the input when
-they have no escapes, so the index holds no copies of them. A binding that
+redefined tables can be detected. Entries are stored in blocks of 4,096
+(the first starts at 64 and doubles), and large tables add a hash table that
+grows by doubling, so the peak was 0.5 to 2.3 times the input. The
+lockfile's peak was 3 KiB, because the entries of each `[[package]]`
+element are reused for the next one. Strings and keys are slices of the
+input when they have no escapes, so the index holds no copies of them. A binding that
 builds values from the events keeps nothing of pomodoro's after `Parse()`
 returns. For a JavaScript binding, the values live on the JavaScript heap.
 
@@ -310,10 +340,10 @@ Memory as a multiple of input size (peak / held), and allocations:
 
 | Input | toml11 | toml++ | pomodoro, tree | pomodoro, events |
 | --- | ---: | ---: | ---: | ---: |
-| lockfile | 25.0x / 13.4x, 104M | 5.9x / 5.9x, 609k | 15.1x / 10.0x, 322k | 2.0x / 0, 34 |
-| config | 22.9x / 21.9x, 131M | 10.3x / 10.2x, 1.0M | 15.2x / 11.0x, 407k | 4.0x / 0, 38 |
-| data | 39.8x / 38.8x, 230M | 11.8x / 11.8x, 1.28M | 28.7x / 19.1x, 441k | 4.0x / 0, 36 |
-| text | 6.6x / 5.6x, 47M | 2.9x / 2.9x, 242k | 4.7x / 3.4x, 121k | 1.0x / 0, 35 |
+| lockfile | 25.0x / 13.4x, 104M | 5.9x / 5.9x, 609k | 13.8x / 10.0x, 322k | 3 KiB / 0, 4 |
+| config | 22.9x / 21.9x, 131M | 10.3x / 10.2x, 1.0M | 14.8x / 11.0x, 407k | 2.3x / 0, 134 |
+| data | 39.8x / 38.8x, 230M | 11.8x / 11.8x, 1.28M | 27.3x / 19.1x, 441k | 2.1x / 0, 134 |
+| text | 6.6x / 5.6x, 47M | 2.9x / 2.9x, 242k | 4.4x / 3.4x, 121k | 0.5x / 0, 49 |
 
 The `tree` column is mostly the test tree, which holds more per value than
 toml++'s nodes do. Its peak exceeds what it holds because the key index and
@@ -321,21 +351,23 @@ the tree's growing vectors are alive at the same time.
 
 On the small documents, the peaks were:
 
-* `pyproject.toml`: 4 KiB for pomodoro events, 10 KiB for toml++, 12 KiB for
-  tomlc17, 15 KiB for pomodoro's tree and 25 KiB for toml11;
-* `Cargo.toml`: 2 KiB, 5 KiB, 8 KiB, 8 KiB and 11 KiB respectively.
+* `pyproject.toml`: 3 KiB for pomodoro events, 10 KiB for toml++, 12 KiB for
+  tomlc17, 16 KiB for pomodoro's tree and 25 KiB for toml11;
+* `Cargo.toml`: 3 KiB, 5 KiB, 8 KiB, 10 KiB and 11 KiB respectively.
 
 **Emitting.** With the output discarded, pomodoro's emitter needed at most
 180 KiB and 17 allocations for these corpora (3 KiB for `pyproject.toml`),
 and this does not grow with the length of the document. That memory is the
 output buffer, the current header path and the stack of open tables. The
 buffer is passed to the sink once it holds 64 KiB, so its capacity grows to
-128 KiB, or more for a single longer value. When the output is a `std::string`, the string dominates.
-The string grows by doubling, so the old and new buffers briefly coexist,
-and the peak was 1.5 to 2.8 times the output for pomodoro, 1.5 to 2.9 times
-for toml++ and 2.0 to 3.0 times for toml11. Reserving the string avoids
-this, as does a sink that writes the output elsewhere in chunks (for example
-a binding that creates the JavaScript string from them).
+128 KiB, or more for a single longer value. A `std::string` is written
+directly, without that buffer, so the string is all the memory. It grows by
+doubling, so the old and new buffers briefly coexist, and the peak was 2.0
+to 2.9 times the output for pomodoro, 1.5 to 2.9 times for toml++ and 2.0
+to 3.0 times for toml11 (where in that range a document falls depends on
+how its length meets the doubling). Reserving the string avoids this, as
+does a sink that writes the output elsewhere in chunks (for example a
+binding that creates the JavaScript string from them).
 
 ## License
 

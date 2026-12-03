@@ -580,6 +580,224 @@ static void TestLargeTables() {
   EXPECT(Valid(doc));
 }
 
+// The key index keeps short lists of keys per table and moves a table's
+// keys to a hash table once it has more than a few. Each case gives the
+// same result with and without extra keys ("@" stands for them) that push
+// the tables involved over that limit.
+static void TestKeyLists() {
+  static const char* const kCases[] = {
+      "a = 1\n@a = 2",
+      "@x = 1\n[x]",
+      "[t]\n@k = 1\n[t.k]",
+      "[t]\n@u.v = 1\n[t.u]",
+      "[t]\n@u.v = 1\n[t.u.w]",
+      "[t]\n@u.v = 1\nu.w = 2",
+      "[t]\n@u.v = 1\nu.v = 2",
+      "[t]\n@u = {v = 1}\n[t.u.w]",
+      "[t]\n@u = {v = 1}\nu.w = 1",
+      "[t]\n@[[t.a]]\n[t]",
+      "[t]\n@[[t.a]]\nb = 1\n[[t.a]]\nb = 1",
+      "[t]\n@[[t.a]]\n[t.a]",
+      "x = {@a = 1, a = 2}",
+      "x = {@a.b = 1, a.c = 2}",
+      "x = {@a.b = 1, a = 2}",
+      "x = [{@a = 1}, {@a = 1}]",
+      "x = [{@a = 1, a = 2}]",
+      "[a.b]\n@[a]\n@[a.b]",
+      "[a.b]\n[a]\n@c = 1\n[a.b.c]",
+      "[[e]]\n@x = 1\n[[e]]\n@x = 1\nx = 2",
+      "[[e]]\n@x = 1\n[[e]]\n@y = 1\n[e.x]",
+      "[[e]]\n@[e.s]\n@k = 1\n[[e]]\n[e.s]\nk = 1\n[e.s]",
+  };
+  for (const char* c : kCases) {
+    std::string small, large;
+    std::string pad;
+    for (int i = 0; i < 20; ++i) pad += "pad" + std::to_string(i) + " = 0\n";
+    std::string inline_pad;
+    for (int i = 0; i < 20; ++i) inline_pad += "pad" + std::to_string(i) + " = 0, ";
+    for (const char* p = c; *p; ++p) {
+      if (*p != '@') {
+        small += *p;
+        large += *p;
+        continue;
+      }
+      // Inside an inline table, pad with inline keys.
+      int open = 0;
+      for (const char* q = c; q < p; ++q) open += *q == '{' ? 1 : *q == '}' ? -1 : 0;
+      large += open > 0 ? inline_pad : pad;
+    }
+    const std::string a = Json(small);
+    const std::string b = Json(large);
+    if ((a == "error") != (b == "error")) {
+      fprintf(stderr, "key list case differs with padding:\n%s\n", c);
+    }
+    EXPECT((a == "error") == (b == "error"));
+    EXPECT_EQ(ErrorOf(small), ErrorOf(large));
+  }
+}
+
+// The nodes of an element of an array of tables are reused once the next
+// element starts, when nothing else refers to them.
+static void TestElementReuse() {
+  EXPECT_EQ(Json("[[a]]\nx = 1\n[[a]]\nx = 2\n"),
+            "{\"a\":[{\"x\":{\"type\":\"integer\",\"value\":\"1\"}},"
+            "{\"x\":{\"type\":\"integer\",\"value\":\"2\"}}]}");
+  EXPECT_EQ(ErrorOf("[[a]]\nx = 1\n[[a]]\nx = 2\nx = 3"),
+            pomodoro::Error::kDuplicateKey);
+  EXPECT(Valid("[[a]]\n[a.b]\n[[a]]\n[a.b]\n"));
+  EXPECT_EQ(ErrorOf("[[a]]\n[a.b]\n[[a]]\n[a.b]\n[a.b]"),
+            pomodoro::Error::kDuplicateKey);
+  // Tables outside the element stay known.
+  EXPECT_EQ(ErrorOf("[[a]]\n[b]\n[[a]]\n[b]"), pomodoro::Error::kDuplicateKey);
+  EXPECT_EQ(ErrorOf("[[a]]\nx = 1\n[b]\ny = 1\n[[a]]\nx = 2\n[b]"),
+            pomodoro::Error::kDuplicateKey);
+  EXPECT_EQ(ErrorOf("[[a]]\n[b.c]\n[[a]]\n[b]\nc = 1"),
+            pomodoro::Error::kDuplicateKey);
+  EXPECT(Valid("[[a]]\nk = 1\n[[c]]\n[[a]]\nk = 2\n[[c]]\nk = 1"));
+  EXPECT_EQ(ErrorOf("[[a]]\n[[c]]\nk = 1\n[[a]]\n[[c]]\nk = 1\nk = 2"),
+            pomodoro::Error::kDuplicateKey);
+  // Nested arrays of tables.
+  EXPECT_EQ(Json("[[a]]\n[[a.b]]\nx = 1\n[[a.b]]\nx = 2\n[[a]]\n[[a.b]]\n"
+                 "x = 3\n"),
+            "{\"a\":[{\"b\":[{\"x\":{\"type\":\"integer\",\"value\":\"1\"}},"
+            "{\"x\":{\"type\":\"integer\",\"value\":\"2\"}}]},"
+            "{\"b\":[{\"x\":{\"type\":\"integer\",\"value\":\"3\"}}]}]}");
+  EXPECT_EQ(ErrorOf("[[a]]\n[[a.b]]\n[[a]]\n[[a.b]]\nx = 1\nx = 2"),
+            pomodoro::Error::kDuplicateKey);
+  // Elements large enough to be hashed.
+  std::string element = "[[a]]\n";
+  for (int i = 0; i < 20; ++i) element += "k" + std::to_string(i) + " = 1\n";
+  EXPECT(Valid(element + element + element));
+  EXPECT_EQ(ErrorOf(element + element + "k7 = 2\n"),
+            pomodoro::Error::kDuplicateKey);
+  // Many elements, each with sub-tables.
+  std::string doc;
+  for (int i = 0; i < 5000; ++i) {
+    doc += "[[p]]\nname = \"n\"\n[p.deps]\nx = 1\n[[p.f]]\ny = 1\n";
+  }
+  EXPECT(Valid(doc));
+  EXPECT_EQ(ErrorOf(doc + "[p.deps]\n"), pomodoro::Error::kDuplicateKey);
+}
+
+// Every byte value at every position across the 16- and 8-byte blocks of
+// the input check.
+static void TestInputBlocks() {
+  for (int pos = 0; pos < 48; ++pos) {
+    for (int b = 0; b < 256; ++b) {
+      if (b == '\n') continue;
+      std::string doc = "#" + std::string(static_cast<size_t>(pos), 'x');
+      doc += static_cast<char>(b);
+      doc += std::string(20, 'x') + "\na = 1\n";
+      const pomodoro::Result r = ParseResult(doc);
+      pomodoro::Error want = pomodoro::Error::kNone;
+      if (b >= 0x80) {
+        want = pomodoro::Error::kInvalidEncoding;
+      } else if ((b < 0x20 && b != '\t') || b == 0x7F) {
+        want = pomodoro::Error::kInvalidCharacter;
+      }
+      EXPECT_EQ(r.error, want);
+      if (want != pomodoro::Error::kNone) {
+        EXPECT_EQ(r.line, 1u);
+        EXPECT_EQ(r.column, static_cast<uint32_t>(pos + 2));
+      }
+    }
+    // Multi-byte characters across block boundaries.
+    for (const char* ch : {"\xC3\xA9", "\xE2\x82\xAC", "\xF0\x9F\x98\x80"}) {
+      const std::string doc =
+          "#" + std::string(static_cast<size_t>(pos), 'x') + ch + "x\na = 1";
+      EXPECT(Valid(doc));
+      // And in strings, which are scanned in blocks too.
+      const std::string s = "a = \"" +
+                            std::string(static_cast<size_t>(pos), 'x') + ch +
+                            "\\\"\"\nb = '" +
+                            std::string(static_cast<size_t>(pos), 'y') + "'";
+      EXPECT(Valid(s));
+    }
+    // Strings ending at every position.
+    const std::string body(static_cast<size_t>(pos), 'z');
+    EXPECT_EQ(Events("a = \"" + body + "\""), "#0.a \"" + body + "\"\n");
+    EXPECT_EQ(Events("a = '" + body + "'"), "#0.a \"" + body + "\"\n");
+    EXPECT_EQ(Events("a = \"" + body + "\\n\""), "#0.a \"" + body + "\n\"\n");
+    EXPECT_EQ(ErrorOf("a = \"" + body + "\n\""), pomodoro::Error::kSyntax);
+  }
+}
+
+// OnStart() and OnArrayEnd().
+static void TestStartAndEnd() {
+  struct Recorder : pomodoro::BaseHandler {
+    std::string out;
+    bool OnStart(bool ascii) {
+      out += ascii ? "start ascii\n" : "start utf8\n";
+      return true;
+    }
+    bool OnArray(const pomodoro::Place&, pomodoro::Id id) {
+      out += "array " + std::to_string(id) + "\n";
+      return true;
+    }
+    bool OnArrayEnd(pomodoro::Id id) {
+      out += "end " + std::to_string(id) + "\n";
+      return true;
+    }
+    bool OnInteger(const pomodoro::Place& p, int64_t v) {
+      out += std::to_string(p.parent) + ":" + std::to_string(v) + "\n";
+      return true;
+    }
+  };
+  Recorder r;
+  EXPECT(pomodoro::Parse("a = [1, [2, []], {x = [3]}]\n[[t]]\nb = [4]\n"
+                         "[[t]]\n",
+                         r));
+  EXPECT_EQ(r.out,
+            "start ascii\narray 1\n1:1\narray 2\n2:2\narray 3\nend 3\nend 2\n"
+            "array 5\n5:3\nend 5\nend 1\narray 6\narray 8\n8:4\nend 8\n");
+  Recorder u;
+  EXPECT(pomodoro::Parse("# caf\xC3\xA9\na = []", u));
+  EXPECT_EQ(u.out, "start utf8\narray 1\nend 1\n");
+  // A handler with OnArrayOfTables() gets arrays of tables there.
+  struct Kinds : pomodoro::BaseHandler {
+    std::string out;
+    bool OnArray(const pomodoro::Place&, pomodoro::Id id) {
+      out += "array " + std::to_string(id) + "\n";
+      return true;
+    }
+    bool OnArrayOfTables(const pomodoro::Place&, pomodoro::Id id) {
+      out += "tables " + std::to_string(id) + "\n";
+      return true;
+    }
+  } kinds;
+  EXPECT(pomodoro::Parse("a = [{}]\n[[t]]\n[[t]]\nb = []\n", kinds));
+  EXPECT_EQ(kinds.out, "array 1\ntables 3\narray 6\n");
+  // Returning false from either stops the parse.
+  struct StopAtStart : pomodoro::BaseHandler {
+    bool OnStart(bool) { return false; }
+  } s;
+  EXPECT_EQ(pomodoro::Parse("a = 1", s).error, pomodoro::Error::kAborted);
+  struct StopAtEnd : pomodoro::BaseHandler {
+    bool OnArrayEnd(pomodoro::Id) { return false; }
+  } e;
+  EXPECT_EQ(pomodoro::Parse("a = [1]\nb = 2", e).error,
+            pomodoro::Error::kAborted);
+  // ASCII input can still decode to non-ASCII strings, through escapes.
+  struct Strings : pomodoro::BaseHandler {
+    bool ascii = false;
+    std::string value;
+    bool OnStart(bool a) {
+      ascii = a;
+      return true;
+    }
+    bool OnString(const pomodoro::Place&, std::string_view v) {
+      value.assign(v);
+      return true;
+    }
+  } strings;
+  EXPECT(pomodoro::Parse("a = \"\\u00E9\"", strings));
+  EXPECT(strings.ascii);
+  EXPECT_EQ(strings.value, "\xC3\xA9");
+  // The tree builder checks that no element follows the end of its array.
+  EXPECT(Json("a = [[1, 2], [3]]\nb = [{c = [4]}]\n[[d]]\n[[d]]\ne = []")
+         != "error");
+}
+
 // The parsing cases of test/parallel/test-toml.js in nodejs/node#67874.
 static void TestNodeCases() {
   EXPECT_EQ(Json("# comment\ntitle = \"TOML Example\" # trailing\n"
@@ -629,6 +847,10 @@ int main() {
   TestInput();
   TestDepth();
   TestLargeTables();
+  TestKeyLists();
+  TestElementReuse();
+  TestInputBlocks();
+  TestStartAndEnd();
   TestNodeCases();
   printf("%d checks, %d failures\n", checks, failures);
   return failures ? 1 : 0;

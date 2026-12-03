@@ -58,6 +58,20 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+
+// 16-byte vectors for scanning input: GCC and Clang vector extensions where
+// available (they compile to SSE2, NEON and so on, or to scalar code),
+// otherwise SSE2 intrinsics on x64 MSVC. Define POMODORO_NO_SIMD to use only
+// the portable 8-byte loops.
+#if !defined(POMODORO_NO_SIMD) && !defined(POMODORO_SSE2) && \
+    (defined(__GNUC__) || defined(__clang__))
+#define POMODORO_VECTOR_EXTENSIONS 1
+#elif !defined(POMODORO_NO_SIMD) && \
+    (defined(POMODORO_SSE2) || defined(_M_X64) || defined(__SSE2__))
+#undef POMODORO_SSE2
+#define POMODORO_SSE2 1
+#include <emmintrin.h>
+#endif
 #include <string>
 #include <string_view>
 #include <vector>
@@ -153,11 +167,23 @@ struct ParseOptions {
 // A handler that accepts every event. Derive from it and shadow the methods
 // you need; dispatch is static, so there is no virtual call overhead.
 struct BaseHandler {
+  // Before any other event, once the input has been checked: `ascii` is
+  // true if the input is all ASCII. Then so is every key and string that
+  // is a slice of the input; one with escapes, which is not, may still have
+  // non-ASCII characters (written as \u escapes).
+  bool OnStart(bool /*ascii*/) { return true; }
   // A new table `id` (a [header], a table implied by one, a table created by
   // a dotted key, an inline table, or an element of an array of tables).
   bool OnTable(const Place&, Id /*id*/) { return true; }
   // A new array `id` (an inline array, or an array of tables).
   bool OnArray(const Place&, Id /*id*/) { return true; }
+  // The inline array `id` is complete: it gets no more elements. (Arrays of
+  // tables can grow until the end of the document, and get no such event.)
+  bool OnArrayEnd(Id /*id*/) { return true; }
+  // Optional, and not defined here: a handler that has
+  //   bool OnArrayOfTables(const Place&, Id id);
+  // gets arrays of tables there instead of in OnArray(), so that it can
+  // tell them from inline arrays when they start.
   bool OnString(const Place&, std::string_view) { return true; }
   bool OnInteger(const Place&, int64_t) { return true; }
   bool OnFloat(const Place&, double) { return true; }
@@ -205,6 +231,10 @@ inline bool IsDigit(char c) { return c >= '0' && c <= '9'; }
 
 // --- SWAR (8 bytes at a time, portable) ------------------------------------
 
+#if defined(POMODORO_VECTOR_EXTENSIONS)
+typedef uint8_t V16 __attribute__((vector_size(16)));
+#endif
+
 inline constexpr uint64_t kOnes = 0x0101010101010101ULL;
 inline constexpr uint64_t kHighs = 0x8080808080808080ULL;
 
@@ -241,6 +271,37 @@ inline int FirstByte(uint64_t mask) { return std::countr_zero(mask) >> 3; }
 // Returns the first position in [q, end) holding a, b or c, or end.
 inline const char* FindAny3(const char* q, const char* end, char a, char b,
                             char c) {
+#if defined(POMODORO_VECTOR_EXTENSIONS)
+  while (end - q >= 16) {
+    V16 w;
+    memcpy(&w, q, 16);
+    const V16 m = (V16)(w == static_cast<uint8_t>(a)) |
+                  (V16)(w == static_cast<uint8_t>(b)) |
+                  (V16)(w == static_cast<uint8_t>(c));
+    uint64_t lo, hi;
+    memcpy(&lo, &m, 8);
+    memcpy(&hi, reinterpret_cast<const char*>(&m) + 8, 8);
+    if (lo | hi) {
+      if constexpr (std::endian::native == std::endian::big) break;
+      return lo ? q + FirstByte(lo) : q + 8 + FirstByte(hi);
+    }
+    q += 16;
+  }
+#elif defined(POMODORO_SSE2)
+  {
+    const __m128i va = _mm_set1_epi8(a);
+    const __m128i vb = _mm_set1_epi8(b);
+    const __m128i vc = _mm_set1_epi8(c);
+    while (end - q >= 16) {
+      const __m128i w = _mm_loadu_si128(reinterpret_cast<const __m128i*>(q));
+      const int m = _mm_movemask_epi8(
+          _mm_or_si128(_mm_or_si128(_mm_cmpeq_epi8(w, va), _mm_cmpeq_epi8(w, vb)),
+                       _mm_cmpeq_epi8(w, vc)));
+      if (m) return q + std::countr_zero(static_cast<unsigned>(m));
+      q += 16;
+    }
+  }
+#endif
   while (end - q >= 8) {
     const uint64_t w = LoadWord(q);
     const uint64_t m = MatchByte(w, a) | MatchByte(w, b) | MatchByte(w, c);
@@ -248,6 +309,12 @@ inline const char* FindAny3(const char* q, const char* end, char a, char b,
     q += 8;
   }
   while (q < end && *q != a && *q != b && *q != c) ++q;
+  return q;
+}
+
+// The end of a run of bare key characters (A-Z a-z 0-9 _ -) at q.
+inline const char* SkipBare(const char* q, const char* end) {
+  while (q < end && Has(*q, kBare)) ++q;
   return q;
 }
 
@@ -341,11 +408,13 @@ inline void LocateOffset(std::string_view text, size_t offset, Result* r) {
 // does not need to look for them again. Returns the offset of the first
 // problem, or text.size().
 inline size_t CheckInput(std::string_view text, Error* error,
-                         const char** message) {
+                         const char** message, bool* ascii) {
   const char* data = text.data();
   const size_t size = text.size();
+  *ascii = true;
 #if defined(POMODORO_USE_SIMDUTF)
-  if (!simdutf::validate_utf8(data, size)) {
+  *ascii = simdutf::validate_ascii(data, size);
+  if (!*ascii && !simdutf::validate_utf8(data, size)) {
     *error = Error::kInvalidEncoding;
     *message = "invalid UTF-8";
     return simdutf::validate_utf8_with_errors(data, size).count;
@@ -360,6 +429,44 @@ inline size_t CheckInput(std::string_view text, Error* error,
     // 8 bytes at a time: flag bytes below 0x20 (other than tab and LF), DEL,
     // and (unless already validated) bytes above 0x7F.
     uint64_t mask = 0;
+    // 16 bytes at a time where the compiler offers vectors (SSE2 on x86-64,
+    // NEON on arm64), with the same tests; stops at the block that holds the
+    // first flagged byte, which the loop below then finds.
+#if defined(POMODORO_VECTOR_EXTENSIONS)
+    using V = detail::V16;
+    while (i + 16 <= size) {
+      V b;
+      memcpy(&b, data + i, 16);
+      V bad = (V)(b <= 0x1F) & ~((V)(b == '\t') | (V)(b == '\n'));
+      bad |= (V)(b == 0x7F);
+      if (!kValidated) bad |= (V)(b >= 0x80);
+      uint64_t lo, hi;
+      memcpy(&lo, &bad, 8);
+      memcpy(&hi, reinterpret_cast<const char*>(&bad) + 8, 8);
+      if (lo | hi) break;
+      i += 16;
+    }
+#elif defined(POMODORO_SSE2)
+    {
+      const __m128i k1f = _mm_set1_epi8(0x1F);
+      const __m128i tab = _mm_set1_epi8('\t');
+      const __m128i lf = _mm_set1_epi8('\n');
+      const __m128i del = _mm_set1_epi8(0x7F);
+      const __m128i high = _mm_set1_epi8(static_cast<char>(0x80));
+      while (i + 16 <= size) {
+        const __m128i b =
+            _mm_loadu_si128(reinterpret_cast<const __m128i*>(data + i));
+        // b <= 0x1F (unsigned) but not tab or LF, DEL, and b >= 0x80.
+        __m128i bad = _mm_cmpeq_epi8(_mm_min_epu8(b, k1f), b);
+        bad = _mm_andnot_si128(
+            _mm_or_si128(_mm_cmpeq_epi8(b, tab), _mm_cmpeq_epi8(b, lf)), bad);
+        bad = _mm_or_si128(bad, _mm_cmpeq_epi8(b, del));
+        if (!kValidated) bad = _mm_or_si128(bad, _mm_and_si128(b, high));
+        if (_mm_movemask_epi8(bad)) break;
+        i += 16;
+      }
+    }
+#endif
     while (i + 8 <= size) {
       const uint64_t w = LoadWord(data + i);
       const uint64_t control =
@@ -386,6 +493,7 @@ inline size_t CheckInput(std::string_view text, Error* error,
     }
     const uint8_t c = s[i];
     if (c >= 0x80) {
+      *ascii = false;
       const size_t n = Utf8SequenceLength(s + i, size - i);
       if (n == 0) {
         *error = Error::kInvalidEncoding;
@@ -461,8 +569,15 @@ inline unsigned DaysInMonth(unsigned y, unsigned m) {
 //
 // One node per key (and per anonymous table: an element of an array of
 // tables, or an inline table in an array), with the flags that the rules for
-// defining tables need. Keys are found by (parent node, key) in one hash
-// table for the whole document.
+// defining tables need.
+//
+// Each table links its children in a list, newest first, and a key is found
+// by scanning its parent's list. Most tables are small, and a short scan of
+// nodes created close together stays in cache, where a document-wide hash
+// table does not. A table with more than kListMax children moves them to a
+// hash table keyed by (parent node, key). In particular, the keys of an
+// inline table are never hashed unless it is large: once it is closed,
+// nothing can look them up.
 
 enum NodeKind : uint8_t {
   kTableNode,
@@ -474,7 +589,10 @@ enum NodeFlags : uint8_t {
   kExplicit = 1 << 0,  // defined by a [header] (or [[header]])
   kDotted = 1 << 1,    // created or extended by a dotted key
   kFrozen = 1 << 2,    // an inline table: nothing may be added to it
+  kHashed = 1 << 3,    // a table whose children are in the hash table
 };
+
+inline constexpr uint32_t kNoNode = 0xFFFFFFFFu;
 
 struct Node {
   const char* key;
@@ -482,21 +600,24 @@ struct Node {
   uint32_t parent;
   uint32_t hash;
   Id id;          // tables and arrays of tables: the container id
-  uint32_t last;  // arrays of tables: the node of the last element
-  uint32_t count;  // arrays of tables: the number of elements
+  uint32_t link;  // tables: the newest child; arrays of tables: the last
+                  // element
+  uint32_t count;  // tables: children; arrays of tables: elements
+  uint32_t next;   // the next (older) sibling
   uint8_t kind;
   uint8_t flags;
 };
 
-inline constexpr uint32_t kNoNode = 0xFFFFFFFFu;
-
 class KeyIndex {
  public:
+  static constexpr uint32_t kListMax = 8;
+
   void Reset() {
-    nodes_.clear();
+    nodes_.Clear();
     slots_.assign(64, 0);
     mask_ = 63;
-    keyed_ = 0;
+    hashed_ = 0;
+    range_ = kNoNode;
     // Vary the hash between processes (and parses), so that colliding keys
     // cannot be computed in advance.
     seed_ = Mix(reinterpret_cast<uintptr_t>(this) ^
@@ -504,24 +625,40 @@ class KeyIndex {
   }
 
   uint32_t Hash(uint32_t parent, const char* p, size_t n) const {
-    uint64_t h = seed_ ^ ((static_cast<uint64_t>(parent) << 32) | n);
-    while (n >= 8) {
-      h = Mix(h ^ LoadWord(p));
-      p += 8;
-      n -= 8;
+    // Reads only the key's own bytes: it may end the input.
+    uint64_t a, b;
+    if (n >= 8) {
+      a = LoadWord(p);
+      b = LoadWord(p + n - 8);
+      for (size_t i = 8; i + 8 < n; i += 8) a = Mix(a ^ LoadWord(p + i)) + b;
+    } else if (n >= 4) {
+      a = Load32(p);
+      b = Load32(p + n - 4);
+    } else if (n > 0) {
+      a = static_cast<uint8_t>(p[0]) | static_cast<uint8_t>(p[n >> 1]) << 8 |
+          static_cast<uint32_t>(static_cast<uint8_t>(p[n - 1])) << 16;
+      b = 0;
+    } else {
+      a = b = 0;
     }
-    if (n) {
-      uint64_t w = 0;
-      for (size_t i = 0; i < n; ++i) {
-        w |= static_cast<uint64_t>(static_cast<uint8_t>(p[i])) << (8 * i);
-      }
-      h = Mix(h ^ w);
-    }
+    const uint64_t h = Mix((a ^ seed_) * 0x9E3779B97F4A7C15ULL ^ (b << 1) ^
+                           (static_cast<uint64_t>(parent) << 32 | n));
     return static_cast<uint32_t>(h ^ (h >> 32));
   }
 
   uint32_t Find(uint32_t parent, const char* key, uint32_t size,
                 uint32_t hash) const {
+    const Node& t = nodes_[parent];
+    if (!(t.flags & kHashed)) {
+      for (uint32_t c = t.link; c != kNoNode; c = nodes_[c].next) {
+        const Node& n = nodes_[c];
+        if (n.hash == hash && n.key_size == size &&
+            memcmp(n.key, key, size) == 0) {
+          return c;
+        }
+      }
+      return kNoNode;
+    }
     for (uint32_t i = hash & mask_;; i = (i + 1) & mask_) {
       const uint32_t s = slots_[i];
       if (s == 0) return kNoNode;
@@ -533,25 +670,52 @@ class KeyIndex {
     }
   }
 
-  // Adds a node under `parent` with a key that stays valid for the whole
-  // parse. The key must not be present.
+  // Adds a node under the table `parent` with a key that stays valid for the
+  // whole parse. The key must not be present.
   uint32_t Add(uint32_t parent, const char* key, uint32_t size, uint32_t hash,
                uint8_t kind, uint8_t flags) {
-    const uint32_t index = static_cast<uint32_t>(nodes_.size());
-    nodes_.push_back(Node{key, size, parent, hash, 0, kNoNode, 0, kind, flags});
-    if (++keyed_ * 2 > slots_.size()) Grow();
-    Insert(hash, index);
+    const uint32_t index = nodes_.size();
+    if (parent < range_) range_ok_ = false;
+    Node& t = nodes_[parent];
+    const uint32_t next = t.link;
+    t.link = index;
+    const uint32_t count = ++t.count;
+    const bool hashed = t.flags & kHashed;
+    nodes_.Push(Node{key, size, parent, hash, 0, kNoNode, 0, next, kind, flags});
+    if (hashed) {
+      AddHashed(index);
+    } else if (count > kListMax) {
+      nodes_[parent].flags |= kHashed;
+      for (uint32_t c = index; c != kNoNode; c = nodes_[c].next) AddHashed(c);
+    }
     return index;
   }
 
   // Adds a node that is not found by key (the root, array elements).
   uint32_t AddAnonymous(uint8_t kind, uint8_t flags) {
-    const uint32_t index = static_cast<uint32_t>(nodes_.size());
-    nodes_.push_back(Node{"", 0, kNoNode, 0, 0, kNoNode, 0, kind, flags});
+    const uint32_t index = nodes_.size();
+    nodes_.Push(Node{"", 0, kNoNode, 0, 0, kNoNode, 0, kNoNode, kind, flags});
     return index;
   }
 
   Node& operator[](uint32_t i) { return nodes_[i]; }
+
+  // Elements of an array of tables: once the next element starts, nothing
+  // can reach the previous one (headers name the last element), so its
+  // nodes can be reused. StartElement() marks the start of an element;
+  // ReuseElement() drops it if every node created since belongs to it.
+  void StartElement(uint32_t element) {
+    range_ = element;
+    range_ok_ = true;
+    range_hashed_ = hashed_;
+  }
+  bool ReuseElement(uint32_t element) {
+    if (element != range_ || !range_ok_ || hashed_ != range_hashed_) {
+      return false;
+    }
+    nodes_.Truncate(element);
+    return true;
+  }
 
  private:
   static uint64_t Mix(uint64_t h) {
@@ -561,6 +725,17 @@ class KeyIndex {
     h *= 0xC4CEB9FE1A85EC53ULL;
     h ^= h >> 33;
     return h;
+  }
+
+  static uint32_t Load32(const char* p) {
+    uint32_t w;
+    memcpy(&w, p, 4);
+    return w;
+  }
+
+  void AddHashed(uint32_t index) {
+    if (++hashed_ * 2 > slots_.size()) Grow();
+    Insert(nodes_[index].hash, index);
   }
 
   void Insert(uint32_t hash, uint32_t index) {
@@ -579,10 +754,55 @@ class KeyIndex {
     }
   }
 
-  std::vector<Node> nodes_;
+  // Nodes in blocks: growing never copies them, and references stay valid.
+  class Nodes {
+   public:
+    static constexpr uint32_t kBlockBits = 12;
+    static constexpr uint32_t kBlockSize = 1u << kBlockBits;
+    static constexpr uint32_t kFirstSize = 64;
+    Node& operator[](uint32_t i) {
+      return blocks_[i >> kBlockBits][i & (kBlockSize - 1)];
+    }
+    const Node& operator[](uint32_t i) const {
+      return blocks_[i >> kBlockBits][i & (kBlockSize - 1)];
+    }
+    uint32_t size() const { return size_; }
+    // The first block starts small and doubles, copying its nodes, until it
+    // holds kBlockSize; then whole blocks are added, and nothing is copied.
+    // So nodes may move only while there are fewer than kBlockSize.
+    void Push(const Node& n) {
+      if (size_ == capacity_) {
+        if (capacity_ < kBlockSize) {
+          const uint32_t grown = capacity_ ? capacity_ * 2 : kFirstSize;
+          std::unique_ptr<Node[]> block(new Node[grown]);
+          if (size_) memcpy(block.get(), blocks_[0].get(), size_ * sizeof(Node));
+          if (blocks_.empty()) blocks_.emplace_back();
+          blocks_[0] = std::move(block);
+          capacity_ = grown;
+        } else {
+          blocks_.emplace_back(new Node[kBlockSize]);
+          capacity_ += kBlockSize;
+        }
+      }
+      (*this)[size_++] = n;
+    }
+    // Keep the blocks, for reuse.
+    void Clear() { size_ = 0; }
+    void Truncate(uint32_t size) { size_ = size; }
+
+   private:
+    std::vector<std::unique_ptr<Node[]>> blocks_;
+    uint32_t size_ = 0;
+    uint32_t capacity_ = 0;
+  };
+
+  Nodes nodes_;
   std::vector<uint32_t> slots_;
   uint32_t mask_ = 0;
-  size_t keyed_ = 0;
+  size_t hashed_ = 0;
+  uint32_t range_ = kNoNode;  // the current element (see StartElement())
+  bool range_ok_ = false;
+  size_t range_hashed_ = 0;
   uint64_t seed_ = 0;
   uint64_t counter_ = 0;
 };
@@ -903,8 +1123,7 @@ class Parser {
       const char* q = p_;
       const char c = At(q);
       if (Has(c, kBare)) {
-        const char* e = q + 1;
-        while (e < end_ && Has(*e, kBare)) ++e;
+        const char* e = SkipBare(q + 1, end_);
         parts_.push_back(
             KeyPart{q, static_cast<uint32_t>(e - q), kInInput});
         p_ = e;
@@ -994,7 +1213,7 @@ class Parser {
     if (child == kNoNode) return NewTable(*node, part, hash, 0, node);
     const Node& n = index_[child];
     if (n.kind == kArrayOfTablesNode) {
-      *node = n.last;
+      *node = n.link;
       return true;
     }
     if (n.kind == kValueNode) {
@@ -1055,23 +1274,29 @@ class Parser {
       child = index_.Add(node, key, last.size, hash, kArrayOfTablesNode, 0);
       const Id id = next_id_++;
       index_[child].id = id;
-      if (!handler_.OnArray(
-              Place{index_[node].id, 0, {key, last.size}, false}, id)) {
-        return Aborted();
+      const Place place{index_[node].id, 0, {key, last.size}, false};
+      bool ok;
+      if constexpr (requires { handler_.OnArrayOfTables(place, id); }) {
+        ok = handler_.OnArrayOfTables(place, id);
+      } else {
+        ok = handler_.OnArray(place, id);
       }
+      if (!ok) return Aborted();
     } else if (index_[child].kind != kArrayOfTablesNode) {
       return Fail(index_[child].kind == kValueNode
                       ? "an array of tables header names a value"
                       : "an array of tables header names a table",
                   at, Error::kDuplicateKey);
     }
+    index_.ReuseElement(index_[child].link);
     const uint32_t element = index_.AddAnonymous(kTableNode, kExplicit);
+    index_.StartElement(element);
     const Id id = next_id_++;
     index_[element].id = id;
     Node& aot = index_[child];
     const Place place{aot.id, aot.count, {}, true};
     aot.count++;
-    aot.last = element;
+    aot.link = element;
     section_ = element;
     if (!handler_.OnTable(place, id)) return Aborted();
     return true;
@@ -1081,10 +1306,14 @@ class Parser {
   bool ParseKeyval(uint32_t table, uint32_t depth) {
     const char* key_at = p_;
     if (!ParseKey()) return false;
-    SkipWs();
+    // ParseKey() skipped the blanks after the key.
     if (At(p_) != '=') return Fail("expected '=' after a key", p_);
     ++p_;
-    SkipWs();
+    if (p_ < end_ && *p_ == ' ' && (p_ + 1 == end_ || p_[1] > ' ')) {
+      ++p_;  // the usual single space
+    } else {
+      SkipWs();
+    }
     uint32_t node = table;
     const size_t n = parts_.size();
     // In an inline table, the tables that a dotted key creates are nested
@@ -1182,7 +1411,7 @@ class Parser {
       SkipWsCommentNewlines();
       if (At(p_) == ']') {
         ++p_;
-        return true;
+        return handler_.OnArrayEnd(id) || Aborted();
       }
       if (!ParseValue(Place{id, index++, {}, true}, kNoNode, depth + 1)) {
         return false;
@@ -1193,7 +1422,7 @@ class Parser {
         ++p_;
       } else if (c == ']') {
         ++p_;
-        return true;
+        return handler_.OnArrayEnd(id) || Aborted();
       } else {
         return Fail("expected ',' or ']' in an array", p_);
       }
@@ -1269,6 +1498,26 @@ class Parser {
 
   bool ParseNumber(const Place& place) {
     const char* s = p_;
+    {
+      // Fast path: a decimal integer of up to 18 digits (which cannot
+      // overflow) without underscores, not followed by more of a number.
+      const char* q = s;
+      const bool negative = *q == '-';
+      if (*q == '+' || *q == '-') ++q;
+      const char* digits = q;
+      uint64_t v = 0;
+      while (q < end_ && q - digits < 18 && IsDigit(*q)) {
+        v = v * 10 + static_cast<uint64_t>(*q - '0');
+        ++q;
+      }
+      if (q > digits && (q == end_ || !Has(*q, kNumber)) &&
+          (*digits != '0' || q - digits == 1)) {
+        p_ = q;
+        const int64_t value = static_cast<int64_t>(v);
+        return handler_.OnInteger(place, negative ? -value : value) ||
+               Aborted();
+      }
+    }
     const char* e = s;
     while (e < end_ && Has(*e, kNumber)) ++e;
     p_ = e;
@@ -1346,11 +1595,18 @@ class Parser {
       return Fail("invalid number", s);
     }
     if (q != e) return Fail("invalid float", s);
+    double v;
+    const size_t n = static_cast<size_t>(e - s);
+    if (!memchr(s, '_', n)) {
+      if (!ParseDouble(std::string_view(s, n), &v)) {
+        return Fail("invalid float", s);
+      }
+      return handler_.OnFloat(place, v) || Aborted();
+    }
     // Copy without underscores.
     char buf[128];
     std::string heap;
     char* out = buf;
-    const size_t n = static_cast<size_t>(e - s);
     if (n > sizeof(buf)) {
       heap.resize(n);
       out = heap.data();
@@ -1359,7 +1615,6 @@ class Parser {
     for (const char* c = s; c < e; ++c) {
       if (*c != '_') out[len++] = *c;
     }
-    double v;
     if (!ParseDouble(std::string_view(out, len), &v)) {
       return Fail("invalid float", s);
     }
@@ -1550,11 +1805,17 @@ Result Parse(std::string_view input, Handler& handler,
   Result result;
   Error error = Error::kNone;
   const char* message = "";
-  const size_t bad = detail::CheckInput(input, &error, &message);
+  bool ascii = true;
+  const size_t bad = detail::CheckInput(input, &error, &message, &ascii);
   if (bad != input.size()) {
     result.error = error;
     result.message = message;
     detail::LocateOffset(input, bad, &result);
+    return result;
+  }
+  if (!handler.OnStart(ascii)) {
+    result.error = Error::kAborted;
+    result.message = "aborted by the handler";
     return result;
   }
   detail::Parser<Handler> parser(input, handler, options);

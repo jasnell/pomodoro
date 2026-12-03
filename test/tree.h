@@ -43,10 +43,19 @@ class Builder : public pomodoro::BaseHandler {
     doc_->values.clear();
     doc_->values.emplace_back();
     ids_.push_back(0);
+    closed_.push_back(false);
   }
 
   bool OnTable(const pomodoro::Place& place, pomodoro::Id id) {
     return NewContainer(place, id, Kind::kTable);
+  }
+  bool OnArrayEnd(pomodoro::Id id) {
+    if (id >= ids_.size() || doc_->values[ids_[id]].kind != Kind::kArray) {
+      return Violation("end of an unknown array");
+    }
+    if (closed_[id]) return Violation("array ended twice");
+    closed_[id] = true;
+    return true;
   }
   bool OnArray(const pomodoro::Place& place, pomodoro::Id id) {
     return NewContainer(place, id, Kind::kArray);
@@ -92,12 +101,14 @@ class Builder : public pomodoro::BaseHandler {
     const size_t index = doc_->values.size();
     if (!Put(place, std::move(value))) return false;
     ids_.push_back(index);
+    closed_.push_back(false);
     return true;
   }
 
   bool Put(const pomodoro::Place& place, Value value) {
     if (place.parent >= ids_.size()) return Violation("unknown parent id");
     const size_t parent = ids_[place.parent];
+    if (closed_[place.parent]) return Violation("element after the end");
     const size_t index = doc_->values.size();
     doc_->values.push_back(std::move(value));
     Value& p = doc_->values[parent];
@@ -127,6 +138,7 @@ class Builder : public pomodoro::BaseHandler {
   Document* doc_;
   bool check_keys_;
   std::vector<size_t> ids_;  // container id -> value index
+  std::vector<bool> closed_;  // container id -> an array that has ended
 };
 
 // --- Tagged JSON, as used by toml-test -------------------------------------
